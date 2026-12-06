@@ -7,6 +7,16 @@
 </div>
 
 <br/><br/>
+
+> **Onyx runtime fork (`onyx/runtime-3.2.15`).** Upstream v3.2.15 plus the
+> changes Onyx needs: `stream.py` starts on Python 3.14 (`asyncio.run`), exits
+> non-zero when it cannot connect or stream, and returns proper metadata on an
+> HTTP error; URL and AIFF audio are normalized to PCM WAV before RAOP;
+> spawned file playback is serialized and reaps the previous process; stale
+> process events cannot clear newer playback; and `npm run build` copies only
+> the Python runtime helpers (no POSIX `cp`). Install it from a commit-labelled
+> tarball, not from npm.
+
 <p align="center" vertical-align="middle">
     <a href="https://github.com/homebridge-plugins/homebridge-homepod-radio"><img src="homepod-radio.png" height="140"></a>
     <a href="https://github.com/homebridge/homebridge"><img src="https://raw.githubusercontent.com/homebridge/branding/master/logos/homebridge-wordmark-logo-vertical.png" height="140"></a>

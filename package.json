@@ -30,6 +30,13 @@
     "pyatv"
   ],
   "main": "dist/index.js",
+  "files": [
+    "dist/",
+    "config.schema.json",
+    "README.md",
+    "LICENSE",
+    "homepod-radio.png"
+  ],
   "engines": {
     "node": "^22.0.0 || ^24.0.0 || ^26.0.0",
     "homebridge": "^1.8.0 || ^2.0.0-beta.0"
@@ -39,7 +46,7 @@
     "lint": "eslint src/**.ts --max-warnings=0",
     "watch": "npm run build && npm link && nodemon",
     "build": "rimraf ./dist && tsc && npm run copy",
-    "copy": "cp bin/* dist",
+    "copy": "node scripts/copy-runtime.mjs",
     "e2e": "npm run build && node dist/e2e/test_e2e.js",
     "prepublishOnly": "npm run lint && npm run build"
   },

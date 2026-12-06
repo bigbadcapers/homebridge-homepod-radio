@@ -1,0 +1,5 @@
+# Source branch: keep LF everywhere so eslint's linebreak-style passes on any OS.
+* text=auto eol=lf
+*.mp3 binary
+*.png binary
+*.jpeg binary

@@ -5,12 +5,19 @@ import { WarmPlayer } from './warmPlayer.js';
 
 import * as child from 'child_process';
 import * as path from 'path';
+import { setTimeout as timeout } from 'timers/promises';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 
 const execAsync = promisify(child.exec);
 
 const __filename = fileURLToPath(import.meta.url);
+
+export type SpawnProcess = (
+    command: string,
+    args: readonly string[],
+    options: child.SpawnOptions,
+) => child.ChildProcess;
 
 /**
  * AirPlay device
@@ -20,6 +27,7 @@ export class AirPlayDevice {
     private readonly STREAMING_RESTART_TIMEOUT = 500;
     private readonly HEARTBEAT_TIMEOUT = 5000;
     private readonly LAST_SEEN_THRESHOLD_MS = 10000;
+    private readonly PROCESS_STOP_TIMEOUT_MS = 5000;
 
     private readonly DEFAULT_ARTWORK_URL =
         'https://www.apple.com/v/apple-music/q/images/shared/og__ckjrh2mu8b2a_image.png';
@@ -29,6 +37,8 @@ export class AirPlayDevice {
     private lastSeen!: number;
     private heartbeat: ReturnType<typeof setInterval> | undefined;
     private streamingRetries = 0;
+    private filePlaybackSequence = 0;
+    private filePlaybackQueue: Promise<void> = Promise.resolve();
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     private readonly debug: (message: string, ...parameters: any[]) => void;
@@ -42,15 +52,10 @@ export class AirPlayDevice {
         private readonly streamMetadataUrl?: string,
         private readonly streamArtworkUrl?: string,
         private readonly warmPlayer?: WarmPlayer,
+        private readonly spawnProcess: SpawnProcess = child.spawn,
     ) {
         this.debug = this.verboseMode ? this.logger.info.bind(this.logger) : this.logger.debug.bind(this.logger);
         this.pluginPath = path.resolve(path.dirname(__filename), '..', '..');
-    }
-
-    private async killProcess(procId: number): Promise<void> {
-        const cmd = `kill -9 ${procId}`;
-        const result = await execAsync(cmd);
-        this.debug(`[${this.streamerName}] Executing "${result}" result: ${JSON.stringify(result)}`);
     }
 
     public async getPlaybackTitle(): Promise<string> {
@@ -65,7 +70,20 @@ export class AirPlayDevice {
         await execAsync(setVolumeCmd);
     }
 
-    public async playFile(filePath: string, volume: number): Promise<boolean> {
+    /**
+     * File requests are serialized: each one stops and reaps the previous
+     * process before spawning its own, so rapid presses cannot leave two
+     * stream.py children fighting over the same HomePod.
+     */
+    public playFile(filePath: string, volume: number): Promise<boolean> {
+        const requestId = ++this.filePlaybackSequence;
+        const run = () => this.playFileNow(filePath, volume, requestId);
+        const next = this.filePlaybackQueue.then(run, run);
+        this.filePlaybackQueue = next.then(() => undefined, () => undefined);
+        return next;
+    }
+
+    private async playFileNow(filePath: string, volume: number, requestId: number): Promise<boolean> {
         // Prefer the shared warm worker (held pyatv connection) when available,
         // falling back to the per-press spawn path below if it is down or fails.
         if (this.warmPlayer && this.warmPlayer.isReady()) {
@@ -83,6 +101,13 @@ export class AirPlayDevice {
                 this.warmPlaying = false;
                 this.logger.warn(`[${this.streamerName}] Warm play error, falling back to spawn: ${err}`);
             }
+        }
+
+        if (this.streaming) {
+            this.logger.info(
+                `[${this.streamerName}] File request ${requestId} stopping previous process ${this.streaming.pid}`,
+            );
+            await this.endStreaming();
         }
 
         // create pipe for the command:
@@ -105,30 +130,38 @@ export class AirPlayDevice {
 
         this.debug(`[${this.streamerName}] Child: python3 ${streamParams.join(' ')}`);
 
-        this.streaming = child.spawn(
+        const streaming = this.spawnProcess(
             'python3',
             streamParams,
             { cwd: this.pluginPath, env: { ...process.env } },
         );
+        this.streaming = streaming;
 
-        this.streaming.stdout!.on('data', (data) => {
+        streaming.stdout!.on('data', (data) => {
             this.debug(`[${this.streamerName}] Streaming data: ${data}`);
         });
 
-        this.streaming.on('exit', async (code, signal) => {
-            this.debug(`[${this.streamerName}] Streaming exit: code ${code} signal ${signal}`);
-            const streamExited = true;
-            await this.endStreaming(streamExited);
+        streaming.on('exit', async (code, signal) => {
+            this.logger.info(
+                `[${this.streamerName}] File request ${requestId} process ${streaming.pid} exited: ` +
+                `code ${code} signal ${signal}`,
+            );
+            await this.endStreaming(true, streaming);
         });
 
-        this.streaming.stderr!.on('data', (data) => {
+        streaming.on('error', async (err) => {
+            this.logger.error(`[${this.streamerName}] File request ${requestId} process ${streaming.pid} failed: ${err}`);
+            await this.endStreaming(true, streaming);
+        });
+
+        streaming.stderr!.on('data', (data) => {
             this.debug(`[${this.streamerName}] Streaming data: ${data}`);
         });
 
         this.debug(`[${this.streamerName}] Started heartbeat ${this.heartbeat}`);
 
-        this.debug(`[${this.streamerName}] Spawn streaming: ${this.streaming.pid}`);
-        this.logger.info(`[${this.streamerName}] Started file streaming ${filePath}`);
+        this.debug(`[${this.streamerName}] Spawn streaming: ${streaming.pid}`);
+        this.logger.info(`[${this.streamerName}] File request ${requestId} started ${filePath} (process ${streaming.pid})`);
         return true;
     }
 
@@ -220,24 +253,24 @@ export class AirPlayDevice {
 
         this.logger.debug(`[${this.streamerName}] Child: python3 ${streamParams.join(' ')}`);
 
-        this.streaming = child.spawn(
+        const streaming = this.spawnProcess(
             'python3',
             streamParams,
             { cwd: this.pluginPath, env: { ...process.env } },
         );
+        this.streaming = streaming;
 
-        this.streaming.stdout!.on('data', (data) => {
+        streaming.stdout!.on('data', (data) => {
             this.debug(`[${this.streamerName}] Streaming data: ${data}`);
             heartbeat('streaming', heartbeatFailed);
         });
 
-        this.streaming.on('exit', async (code, signal) => {
+        streaming.on('exit', async (code, signal) => {
             this.debug(`[${this.streamerName}] Streaming exit: code ${code} signal ${signal}`);
-            const streamExited = true;
-            await this.endStreaming(streamExited);
+            await this.endStreaming(true, streaming);
         });
 
-        this.streaming.stderr!.on('data', (data) => {
+        streaming.stderr!.on('data', (data) => {
             this.debug(`[${this.streamerName}] Streaming data: ${data}`);
             heartbeat('streaming', heartbeatFailed);
         });
@@ -254,33 +287,62 @@ export class AirPlayDevice {
 
         this.debug(`[${this.streamerName}] Started heartbeat ${this.heartbeat}`);
 
-        this.debug(`[${this.streamerName}] Spawn streaming: ${this.streaming.pid}`);
+        this.debug(`[${this.streamerName}] Spawn streaming: ${streaming.pid}`);
         this.logger.info(`[${this.streamerName}] Started streaming ${streamUrl}`);
         return true;
     }
 
-    private async endStreaming(streamExited: boolean = false): Promise<boolean> {
+    /**
+     * Stop `target` (default: the current process). Events from a process that
+     * has already been replaced are ignored so they cannot clear the newer one.
+     */
+    private async endStreaming(streamExited: boolean = false, target = this.streaming): Promise<boolean> {
         try {
             this.warmPlaying = false;
-            if (this.streaming === undefined) {
-                this.debug(`[${this.streamerName}] End streaming: streaming: ${this.streaming}`);
-                return Promise.resolve(true);
+            if (target === undefined) {
+                this.debug(`[${this.streamerName}] End streaming: streaming: ${target}`);
+                return true;
             }
-            this.debug(`[${this.streamerName}] Killing process: streaming: ${this.streaming.pid}`);
+            if (this.streaming !== target) {
+                this.debug(`[${this.streamerName}] Ignoring stale process event: ${target.pid}`);
+                return true;
+            }
+            this.debug(`[${this.streamerName}] Killing process: streaming: ${target.pid}`);
 
             this.debug(`[${this.streamerName}] Cleared heartbeat ${this.heartbeat} - stop requested`);
             clearInterval(this.heartbeat);
             this.heartbeat = undefined;
 
             if (!streamExited) {
-                await this.killProcess(this.streaming.pid!);
+                await this.stopProcess(target);
             }
-            this.streaming = undefined;
+            if (this.streaming === target) {
+                this.streaming = undefined;
+            }
         } catch (err) {
             this.logger.error(`[${this.streamerName}] Error while trying to stop: ${err}`);
-            this.streaming = undefined;
+            throw err;
         }
-        return Promise.resolve(true);
+        return true;
+    }
+
+    private async stopProcess(proc: child.ChildProcess): Promise<void> {
+        if (proc.exitCode !== null || proc.signalCode !== null) {
+            return;
+        }
+        const exited = new Promise<void>((resolve, reject) => {
+            proc.once('exit', () => resolve());
+            proc.once('error', reject);
+        });
+        if (!proc.kill('SIGKILL') && proc.exitCode === null && proc.signalCode === null) {
+            throw new Error(`failed to signal process ${proc.pid}`);
+        }
+        await Promise.race([
+            exited,
+            timeout(this.PROCESS_STOP_TIMEOUT_MS, undefined, { ref: false }).then(() => {
+                throw new Error(`process ${proc.pid} did not exit after SIGKILL`);
+            }),
+        ]);
     }
 
     public async stop(): Promise<boolean> {
